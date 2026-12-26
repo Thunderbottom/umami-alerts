@@ -9,6 +9,11 @@ A fast, efficient daily analytics report generator for [Umami Analytics](https:/
 - Top referrers and traffic sources
 - Geographic distribution of visitors
 - Browser and device breakdowns
+- Custom event counts
+
+It can also email **alerts** when a custom event happens, when an event
+spikes (e.g. more than 10 `client-error` events in 15 minutes), or when
+traffic goes above or below a threshold. See [Alerts](#alerts).
 
 ## Installation
 
@@ -77,6 +82,72 @@ timezone = "Asia/Kolkata"
 
 You may add multiple such websites under `[websites]` as `[websites.new-example]` with the site's configuration.
 
+Instead of `username` and `password`, a website can use an Umami API key
+(`api_key = "umami_..."`, self-hosted Umami v3.5+, created under your
+profile's API keys). It works with two-factor sign-in and avoids logging in
+on every run. See [`config.sample.toml`](config.sample.toml) for every option.
+
+## Alerts
+
+Add rules to a website and run `umami-alerts --mode alerts` often (every few
+minutes). Each run sends at most one email per website, to
+`alert_recipients` (or `recipients` when that is not set), listing each rule
+that started firing, resolved, or saw new events.
+
+```toml
+[websites.example]
+# ...
+alert_recipients = ["oncall@example.com"]
+
+# Every time a custom event happens (one email per run that saw any).
+[[websites.example.alerts]]
+name = "Child added"
+metric = "event"
+event = "child-added"
+condition = "new"
+
+# More than 10 client errors within 15 minutes; remind hourly while it lasts.
+[[websites.example.alerts]]
+name = "Error spike"
+metric = "event"
+event = "client-error"
+condition = "above"
+threshold = 10
+window_minutes = 15
+repeat_minutes = 60
+
+# No visitors for 6 hours.
+[[websites.example.alerts]]
+name = "No traffic"
+metric = "visitors"
+condition = "below"
+threshold = 1
+window_minutes = 360
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `name` | Unique within the website. Shown in the email, and used to remember the rule's state. |
+| `metric` | `event` (a custom event, named by `event`), `pageviews`, `visitors` or `visits`. |
+| `condition` | `above` / `below`: the count in the last `window_minutes` is greater / less than `threshold`. `new`: the event happened since the previous run (events only). |
+| `repeat_minutes` | While still firing, email again this often. `0` (default): once, when it starts. |
+| `notify_resolved` | Email when the rule stops firing. Default `true`. |
+
+Between runs, alerts mode remembers which rules are firing, separately for
+each alert recipient, in `[app] state_file` (default
+`umami-alerts-state.json`, beside the config file). A recipient whose email
+fails is retried on the next run with a current email, and the others are not
+emailed again. A rule that fails (Umami returns an error for it) does not
+stop the other rules. Overlapping runs are prevented by a lock file beside
+the state file. Editing what a rule checks (its metric, event, condition,
+threshold or window) starts that rule fresh.
+
+`[app] ingest_delay_seconds` (default 30) ends each counting window that far
+in the past, so an event Umami is still writing is counted by the next run.
+
+A `new` rule starts counting from its first run: events from before it
+existed are not emailed.
+
 ## Usage
 
 ```bash
@@ -85,6 +156,9 @@ $ umami-alerts
 
 # Specify config path
 $ umami-alerts --config /path/to/config.toml
+
+# Check alert rules instead of sending the report
+$ umami-alerts --mode alerts --config /path/to/config.toml
 ```
 ### Crontab Configuration
 
@@ -93,13 +167,24 @@ $ umami-alerts --config /path/to/config.toml
 ```bash
 # Add an entry to crontab to run at 8am daily
 0 8 * * * /path/to/umami-alerts --config /path/to/config.toml
+
+# Check alerts every 5 minutes
+*/5 * * * * /path/to/umami-alerts --mode alerts --config /path/to/config.toml
 ```
+
+Both modes exit with a non-zero status when a website, a rule or a recipient
+fails (Umami or SMTP unreachable, or an address rejected), so cron's `MAILTO`
+or your scheduler can report it.
+
+If the report's custom events request fails, the report is still sent, and its
+Custom Events section says "Custom events could not be loaded for this
+report".
 
 ## Development
 
 ### Prerequisites
 
-- Rust 1.70 or higher
+- Rust 1.89 or higher
 - OpenSSL development libraries
 - GCC or compatible C compiler
 - pkg-config

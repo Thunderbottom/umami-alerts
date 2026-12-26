@@ -22,3 +22,7 @@ result-*
 
 # Ignore config.toml
 config.toml
+
+# Claude things
+claude_tmp
+.claude/agent-memory

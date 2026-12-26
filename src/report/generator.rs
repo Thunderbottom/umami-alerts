@@ -1,22 +1,16 @@
 use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono_tz::Tz;
 use handlebars::Handlebars;
-use lettre::{
-    message::{header, Message, MultiPart},
-    transport::smtp::{
-        authentication::Credentials,
-        client::{Tls, TlsParameters},
-    },
-    AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
-};
 use std::sync::Arc;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use super::{helpers, models::ReportData};
 use crate::{
     api::client::UmamiClient,
     api::models::MetricValue,
-    config::models::{ReportType, SmtpConfig, WebsiteConfig},
+    config::models::{ReportType, WebsiteConfig},
     error::{AppError, Result},
+    mailer::Mailer,
 };
 
 #[derive(Debug)]
@@ -39,25 +33,21 @@ impl ReportGenerator {
     pub async fn generate_and_send(
         &self,
         client: &UmamiClient,
-        dry_run: &bool,
         website: &WebsiteConfig,
         report_type: &ReportType,
-        smtp_config: &SmtpConfig,
+        mailer: &Mailer,
         token: &str,
     ) -> Result<()> {
         info!("Generating report for website: {}", website.name);
 
-        let time_range = self.calculate_time_range(&website.timezone, report_type)?;
+        let time_range = self.calculate_time_range(website.timezone, report_type);
         let report_data = self
             .fetch_report_data(client, website, token, time_range, report_type)
             .await?;
         let html = self.render_report(&report_data)?;
 
-        if *dry_run {
-            info!("Dry run enabled, will not send an email");
-        } else {
-            self.send_email(
-                smtp_config,
+        mailer
+            .send_html(
                 &website.recipients,
                 &format!(
                     "{} Analytics Report - {} - {}",
@@ -66,18 +56,14 @@ impl ReportGenerator {
                 &html,
             )
             .await?;
-        }
 
         info!("Successfully sent report for website: {}", website.name);
         Ok(())
     }
 
-    fn calculate_time_range(&self, timezone: &str, report_type: &ReportType) -> Result<TimeRange> {
-        let tz: chrono_tz::Tz = timezone.parse().map_err(|e| {
-            error!("Invalid timezone {}: {}", timezone, e);
-            AppError::Config(format!("Invalid timezone: {e}"))
-        })?;
-
+    /// The period a report covers: yesterday, the seven days ending
+    /// yesterday, or the previous calendar month, in the website's timezone.
+    fn calculate_time_range(&self, tz: Tz, report_type: &ReportType) -> TimeRange {
         let now = Utc::now().with_timezone(&tz);
         let yesterday = now - chrono::Duration::days(1);
 
@@ -161,9 +147,12 @@ impl ReportGenerator {
         };
 
         debug!("Time range: {} to {}", start, end);
-        Ok(TimeRange { start, end, label })
+        TimeRange { start, end, label }
     }
 
+    /// Fetches everything the report shows. A failed custom events request
+    /// does not fail the report: it is logged and `events_unavailable` is set.
+    /// Any other failed request is returned as an error.
     async fn fetch_report_data(
         &self,
         client: &UmamiClient,
@@ -180,14 +169,27 @@ impl ReportGenerator {
         let start_at = time_range.start.timestamp_millis();
         let end_at = time_range.end.timestamp_millis();
 
-        let (stats, pages, countries, browsers, devices, referrers) = tokio::try_join!(
-            client.get_stats(token, &website.id, start_at, end_at),
-            client.get_metrics(token, &website.id, "path", start_at, end_at, 10),
-            client.get_metrics(token, &website.id, "country", start_at, end_at, 10),
-            client.get_metrics(token, &website.id, "browser", start_at, end_at, 5),
-            client.get_metrics(token, &website.id, "device", start_at, end_at, 5),
-            client.get_metrics(token, &website.id, "referrer", start_at, end_at, 5),
-        )?;
+        let (core, events) = tokio::join!(
+            async {
+                tokio::try_join!(
+                    client.get_stats(token, &website.id, start_at, end_at),
+                    client.get_metrics(token, &website.id, "path", start_at, end_at, 10),
+                    client.get_metrics(token, &website.id, "country", start_at, end_at, 10),
+                    client.get_metrics(token, &website.id, "browser", start_at, end_at, 5),
+                    client.get_metrics(token, &website.id, "device", start_at, end_at, 5),
+                    client.get_metrics(token, &website.id, "referrer", start_at, end_at, 5),
+                )
+            },
+            client.get_metrics(token, &website.id, "event", start_at, end_at, 10),
+        );
+        let (stats, pages, countries, browsers, devices, referrers) = core?;
+        let (events, events_unavailable) = match events {
+            Ok(events) => (events, false),
+            Err(e) => {
+                warn!("Custom events unavailable for {}: {e}", website.name);
+                (Vec::new(), true)
+            }
+        };
 
         let bounce_rate = MetricValue {
             value: if stats.visits > 0.0 {
@@ -216,6 +218,8 @@ impl ReportGenerator {
             browsers,
             devices,
             referrers,
+            events,
+            events_unavailable,
         })
     }
 
@@ -227,64 +231,90 @@ impl ReportGenerator {
             AppError::Template(format!("Failed to render report: {e}"))
         })
     }
+}
 
-    async fn send_email(
-        &self,
-        config: &SmtpConfig,
-        recipients: &[String],
-        subject: &str,
-        html_content: &str,
-    ) -> Result<()> {
-        debug!("Sending email to {} recipients", recipients.len());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockito::{Matcher, Server};
+    use serde_json::json;
 
-        let creds = Credentials::new(config.username.clone(), config.password.clone());
+    #[tokio::test]
+    async fn report_survives_a_failed_events_request() {
+        let mut server = Server::new_async().await;
+        let client = UmamiClient::new(server.url()).unwrap();
+        let website: WebsiteConfig = toml::from_str(
+            r#"
+                id = "test-id"
+                name = "Test Site"
+                base_url = "https://analytics.example.com"
+                recipients = ["admin@example.com"]
+            "#,
+        )
+        .unwrap();
 
-        let tls_parameters = if config.tls {
-            let tls_params = if config.skip_tls_verify {
-                TlsParameters::builder(config.host.clone())
-                    .dangerous_accept_invalid_certs(true)
-                    .build()?
-            } else {
-                TlsParameters::new(config.host.clone())?
-            };
-            Tls::Required(tls_params)
-        } else {
-            Tls::None
-        };
-
-        let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?
-            .credentials(creds)
-            .port(config.port)
-            .tls(tls_parameters)
-            .timeout(Some(std::time::Duration::from_secs(config.timeout_seconds)))
-            .build();
-
-        let from_address: lettre::message::Mailbox = config.from.parse()?;
-
-        for recipient in recipients {
-            let email = Message::builder()
-                .from(from_address.clone())
-                .to(recipient.parse()?)
-                .subject(subject)
-                .multipart(
-                    MultiPart::alternative().singlepart(
-                        lettre::message::SinglePart::builder()
-                            .header(header::ContentType::TEXT_HTML)
-                            .body(html_content.to_string()),
-                    ),
-                )?;
-
-            match mailer.send(email).await {
-                Ok(_) => debug!("Email sent successfully to {}", recipient),
-                Err(e) => {
-                    error!("Failed to send email to {}: {}", recipient, e);
-                    return Err(AppError::Smtp(format!(
-                        "Failed to send email to {recipient}: {e}"
-                    )));
-                }
+        let stats = json!({
+            "pageviews": 100,
+            "visitors": 50,
+            "visits": 75,
+            "bounces": 15,
+            "totaltime": 3600,
+            "comparison": {
+                "pageviews": 90,
+                "visitors": 45,
+                "visits": 70,
+                "bounces": 25,
+                "totaltime": 3300
             }
+        });
+        let _stats = server
+            .mock("GET", "/api/websites/test-id/stats")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(stats.to_string())
+            .create_async()
+            .await;
+
+        let mut metric_mocks = Vec::new();
+        for metric_type in ["path", "country", "browser", "device", "referrer"] {
+            let mock = server
+                .mock("GET", "/api/websites/test-id/metrics")
+                .match_query(Matcher::UrlEncoded("type".into(), metric_type.into()))
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(r#"[{"x": "value", "y": 3}]"#)
+                .create_async()
+                .await;
+            metric_mocks.push(mock);
         }
 
-        Ok(())
+        let events = server
+            .mock("GET", "/api/websites/test-id/metrics")
+            .match_query(Matcher::UrlEncoded("type".into(), "event".into()))
+            .with_status(500)
+            .create_async()
+            .await;
+
+        let generator = ReportGenerator::new(Arc::new(Handlebars::new()));
+        let time_range = generator.calculate_time_range(website.timezone, &ReportType::Daily);
+        let data = generator
+            .fetch_report_data(&client, &website, "token", time_range, &ReportType::Daily)
+            .await
+            .unwrap();
+
+        events.assert_async().await;
+        assert!(data.events_unavailable);
+        assert!(data.events.is_empty());
+        assert_eq!(data.stats.pageviews, 100.0);
+        for metrics in [
+            &data.pages,
+            &data.countries,
+            &data.browsers,
+            &data.devices,
+            &data.referrers,
+        ] {
+            assert_eq!(metrics.len(), 1);
+        }
     }
 }

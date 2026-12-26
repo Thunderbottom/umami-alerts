@@ -1,0 +1,1 @@
+ - CRITICAL: After any changes to the code have been made, be sure to write an entry including date, time, current git commit hash and the intention of the code changes to the file AI_JOURNAL.md. Always add the newest entry to the top or beginning of the file. The the goal of the work is the main thing you should be noting

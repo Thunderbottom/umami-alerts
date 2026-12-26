@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>{{> base_styles}}
+        .body { padding: 8px 32px 24px; }
+        .item { padding: 16px 0; border-bottom: 1px solid #f1f5f9; }
+        .item:last-child { border-bottom: none; }
+        .name { font-size: 16px; font-weight: 700; margin: 8px 0 2px; }
+        .rule { font-size: 12px; color: #94a3b8; margin: 0 0 8px; }
+        .detail { font-size: 14px; color: #374151; margin: 0; }
+        .actions { padding: 0 32px 24px; }
+        .button {
+            display: inline-block;
+            font-size: 13px;
+            font-weight: 600;
+            color: #ffffff;
+            background: #6366f1;
+            padding: 8px 14px;
+            border-radius: 6px;
+            text-decoration: none;
+        }
+        @media only screen and (max-width: 480px) {
+            .header, .body, .actions, .footer { padding-left: 20px; padding-right: 20px; }
+        }
+    </style>
+</head>
+<body>
+<div class="wrapper">
+<div class="email">
+    <div class="accent"></div>
+
+    <div class="header">
+        <p class="site-name">{{website_name}}</p>
+        <p class="period">Checked {{checked_at}}</p>
+    </div>
+
+    <div class="body">
+        {{#each items}}
+        <div class="item">
+            <span class="badge tone-{{tone}}">{{status}}</span>
+            <p class="name">{{name}}</p>
+            <p class="rule">{{rule}}</p>
+            <p class="detail">{{detail}}</p>
+        </div>
+        {{/each}}
+    </div>
+
+    <div class="actions">
+        <a class="button" href="{{dashboard_url}}">Open in Umami</a>
+    </div>
+
+    <div class="footer">
+        <a href="https://github.com/Thunderbottom/umami-alerts">umami-alerts</a>
+    </div>
+</div>
+</div>
+</body>
+</html>

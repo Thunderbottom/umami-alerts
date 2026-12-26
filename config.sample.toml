@@ -9,6 +9,12 @@ max_concurrent_jobs = 4
 # The duration for which the report is generated. Can be daily, weekly, or monthly.
 # monthly covers the previous calendar month.
 report_type = "weekly"
+# Used by `--mode alerts` to remember which alerts are firing between runs.
+# A relative path is relative to this config file's directory.
+state_file = "umami-alerts-state.json"
+# Alert windows end this many seconds before now, so an event Umami is
+# still writing is counted by the next run instead of being missed.
+ingest_delay_seconds = 30
 
 [smtp]
 # SMTP Host and Port
@@ -35,16 +41,69 @@ base_url = "https://analytics.example.com"
 id = "e97f683e-12e8-4fb5-970b-f5171804fe21"
 # Set this to a sitename, or a URL. Whatever flaots your boat.
 name = "Example Website"
-# Umami does not have the concept of "API Keys". Instead, these keys
-# are generated on each login. So a username and password with access
-# is required here.
+# Sign in with a username and password of a user who can view the website...
 username = "your-username"
 password = "your-password"
+# ...or, on self-hosted Umami v3.5+, with an API key instead (Settings >
+# Profile > API keys). It keeps working with two-factor sign-in and avoids
+# logging in on every run. Set either api_key, or username and password.
+# api_key = "umami_..."
 # Email reports are generated and sent per website.
 recipients = ["user@example.com"]
+# Who receives this website's alerts. Leave out to use `recipients`.
+alert_recipients = ["oncall@example.com"]
 # The timezone to be used for the website. This impacts the report data
 # collected by the app.
 timezone = "UTC"
+
+# Alerts, checked by `umami-alerts --mode alerts` (run it from cron, e.g.
+# every 5 minutes). Each run sends at most one email per website, listing
+# every alert that started firing, is still firing (see repeat_minutes),
+# resolved, or saw new events.
+#
+#   name             Unique within the website. Shown in the email.
+#   metric           "event" (a custom event, set `event`), "pageviews",
+#                    "visitors" or "visits".
+#   condition        "above" or "below" `threshold` within the last
+#                    `window_minutes`; or "new": the event happened since
+#                    the previous run (event metric only).
+#   repeat_minutes   While still firing, email again this often.
+#                    0 (default): only when it starts firing.
+#   notify_resolved  Email when it stops firing (default true).
+
+# Every time someone adds a child.
+[[websites.example.alerts]]
+name = "Child added"
+metric = "event"
+event = "child-added"
+condition = "new"
+
+# More than 10 client errors within 15 minutes.
+[[websites.example.alerts]]
+name = "Error spike"
+metric = "event"
+event = "client-error"
+condition = "above"
+threshold = 10
+window_minutes = 15
+repeat_minutes = 60
+
+# No visitors at all for 6 hours: the tracker or the site may be broken.
+[[websites.example.alerts]]
+name = "No traffic"
+metric = "visitors"
+condition = "below"
+threshold = 1
+window_minutes = 360
+
+# A traffic surge: over 500 pageviews in an hour.
+[[websites.example.alerts]]
+name = "Traffic surge"
+metric = "pageviews"
+condition = "above"
+threshold = 500
+window_minutes = 60
+notify_resolved = false
 
 # You may add more websites as such.
 [websites.example-io]

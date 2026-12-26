@@ -14,4 +14,8 @@ pub struct ReportData {
     pub browsers: Vec<Metric>,
     pub devices: Vec<Metric>,
     pub referrers: Vec<Metric>,
+    /// Custom events (`umami.track(...)`), busiest first.
+    pub events: Vec<Metric>,
+    /// True when the custom events request failed. `events` is then empty.
+    pub events_unavailable: bool,
 }
